@@ -1,0 +1,67 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'macOS runner label'
+        required: false
+        default: 'macos-26'
+        type: string
+  push:
+    branches: [main, master]
+
+jobs:
+  build-ipa:
+    runs-on: ${{ github.event.inputs.runner || 'macos-26' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CocoaPods
+        run: |
+          set -e
+          if ! command -v pod >/dev/null 2>&1; then
+            brew install cocoapods || sudo gem install cocoapods
+          fi
+          pod --version
+
+      - name: Install pods
+        run: pod install --verbose
+
+      - name: Build unsigned app
+        run: |
+          set -o pipefail
+          xcodebuild -version
+          xcodebuild \
+            -workspace FolderPlayer.xcworkspace \
+            -scheme FolderPlayer \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          set -e
+          APP_DIR="$RUNNER_TEMP/dd/Build/Products/Release-iphoneos"
+          ls -la "$APP_DIR"
+          rm -rf "$RUNNER_TEMP/ipa"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP_DIR/FolderPlayer.app" "$RUNNER_TEMP/ipa/Payload/"
+          cd "$RUNNER_TEMP/ipa"
+          zip -qry FolderPlayer-unsigned.ipa Payload
+          ls -lh FolderPlayer-unsigned.ipa
+          echo "IPA_PATH=$RUNNER_TEMP/ipa/FolderPlayer-unsigned.ipa" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FolderPlayer-unsigned-ipa
+          path: ${{ env.IPA_PATH }}
+          if-no-files-found: error
+          retention-days: 30
