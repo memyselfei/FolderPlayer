@@ -32,8 +32,9 @@ jobs:
       - name: Download local Whisper model
         run: |
           set -e
-          python3 -m pip install --quiet --upgrade huggingface_hub
-          python3 - "$WHISPER_MODEL_ID" "$RUNNER_TEMP/whisper" <<'PY'
+          python3 -m venv "$RUNNER_TEMP/hfenv"
+          "$RUNNER_TEMP/hfenv/bin/python" -m pip install --quiet --upgrade huggingface_hub
+          "$RUNNER_TEMP/hfenv/bin/python" - "$WHISPER_MODEL_ID" "$RUNNER_TEMP/whisper" <<'PY'
           import sys, os, shutil
           from huggingface_hub import snapshot_download, hf_hub_download
           model_id, out = sys.argv[1], sys.argv[2]
