@@ -28,6 +28,10 @@ struct PlayerContentView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("nightShiftEnabled") private var nightShiftEnabled = false
     @AppStorage("autoSpeechEnabled") private var autoSpeechEnabled = true
+    @AppStorage("translationEngine") private var translationEngine = "local"
+    @AppStorage("qwenApiKey") private var qwenApiKey = ""
+    @AppStorage("qwenEndpoint") private var qwenEndpoint = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+    @AppStorage("qwenModel") private var qwenModel = "qwen-plus"
 
     @State private var lastAutoSpeechPath: String?
 
@@ -43,6 +47,8 @@ struct PlayerContentView: View {
 
     @State private var translationConfig: TranslationSession.Configuration?
     @State private var pendingTranslation: TranslationRequest?
+    @State private var translationTask: Task<Void, Never>?
+    @State private var translationStatusText = "正在翻译字幕…"
 
     init(library: LibraryStore, playlist: [MediaItem], startIndex: Int) {
         _model = StateObject(wrappedValue: PlayerModel(library: library, playlist: playlist, startIndex: startIndex))
@@ -106,7 +112,10 @@ struct PlayerContentView: View {
         .onChange(of: model.mediaURL) { _, _ in
             startAutoSpeechIfNeeded()
         }
-        .onDisappear { model.stop() }
+        .onDisappear {
+            translationTask?.cancel()
+            model.stop()
+        }
         .task {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -118,10 +127,11 @@ struct PlayerContentView: View {
         .onChange(of: model.translationRequest) { _, request in
             guard let request else { return }
             pendingTranslation = request
-            translationConfig = TranslationSession.Configuration(
-                source: request.sourceHint.map { Locale.Language(identifier: $0) },
-                target: Locale.Language(identifier: request.target)
-            )
+            translationStatusText = "正在翻译字幕…"
+            translationTask?.cancel()
+            translationTask = Task { @MainActor in
+                await runTranslation(request)
+            }
         }
         .translationTask(translationConfig) { session in
             guard let request = pendingTranslation else { return }
@@ -497,7 +507,7 @@ struct PlayerContentView: View {
         VStack(spacing: 10) {
             ProgressView()
                 .tint(.white)
-            Text(speech.isWorking ? speech.statusText : "正在翻译字幕…")
+            Text(speech.isWorking ? speech.statusText : (model.isTranslating ? translationStatusText : "正在翻译字幕…"))
                 .font(.subheadline.weight(.semibold))
         }
         .foregroundStyle(.white)
@@ -595,6 +605,54 @@ struct PlayerContentView: View {
         default:
             break
         }
+    }
+
+    // MARK: - 字幕翻译（在线 Qwen → 设备端大模型 → 系统离线翻译 → 逐级兜底）
+
+    @MainActor
+    private func runTranslation(_ request: TranslationRequest) async {
+        let key = qwenApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. 选了在线 Qwen 且填了 Key：先走网络
+        if translationEngine == "qwen", !key.isEmpty {
+            translationStatusText = "正在用 Qwen 在线翻译字幕…"
+            do {
+                let translated = try await QwenSubtitleTranslator.translate(
+                    cues: request.cues,
+                    sourceHint: request.sourceHint,
+                    target: request.target,
+                    apiKey: key,
+                    endpoint: qwenEndpoint,
+                    model: qwenModel
+                )
+                guard !Task.isCancelled else { return }
+                model.applyTranslation(translated)
+                return
+            } catch {
+                // 断网 / Key 错误 / 额度用完 / 超时 → 自动退回本地
+                print("Qwen translate failed: \(error.localizedDescription)")
+            }
+        }
+
+        // 2. 设备端大模型（iPadOS 26+ 且开启 Apple Intelligence，离线可用）
+        if LocalLLMSubtitleTranslator.isAvailable {
+            translationStatusText = "正在用设备端大模型翻译字幕…"
+            do {
+                let translated = try await LocalLLMSubtitleTranslator.translate(cues: request.cues, target: request.target)
+                guard !Task.isCancelled else { return }
+                model.applyTranslation(translated)
+                return
+            } catch {
+                print("Local LLM translate failed: \(error.localizedDescription)")
+            }
+        }
+
+        // 3. 系统本地离线翻译包
+        translationStatusText = "正在用离线翻译包翻译字幕…"
+        translationConfig = TranslationSession.Configuration(
+            source: request.sourceHint.map { Locale.Language(identifier: $0) },
+            target: Locale.Language(identifier: request.target)
+        )
     }
 
     // MARK: - 语音识别

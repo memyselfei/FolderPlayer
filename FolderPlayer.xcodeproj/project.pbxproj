@@ -22,6 +22,7 @@
 		A1000000000000000000000D /* NightShiftManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000D /* NightShiftManager.swift */; };
 		A1000000000000000000000E /* PiPManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000E /* PiPManager.swift */; };
 		A1000000000000000000000F /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000F /* SettingsView.swift */; };
+		A10000000000000000000010 /* SubtitleTranslator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000011 /* SubtitleTranslator.swift */; };
 		A20000000000000000000001 /* WhisperKit in Frameworks */ = {isa = PBXBuildFile; productRef = P20000000000000000000001 /* WhisperKit */; };
 /* End PBXBuildFile section */
 
@@ -42,6 +43,7 @@
 		B1000000000000000000000E /* PiPManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PiPManager.swift"; sourceTree = "<group>"; };
 		B1000000000000000000000F /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SettingsView.swift"; sourceTree = "<group>"; };
 		B10000000000000000000010 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info.plist"; sourceTree = "<group>"; };
+		B10000000000000000000011 /* SubtitleTranslator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SubtitleTranslator.swift"; sourceTree = "<group>"; };
 		B100000000000000000000FF /* FolderPlayer.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FolderPlayer.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -83,6 +85,7 @@
 				B1000000000000000000000D /* NightShiftManager.swift */,
 				B1000000000000000000000E /* PiPManager.swift */,
 				B1000000000000000000000F /* SettingsView.swift */,
+				B10000000000000000000011 /* SubtitleTranslator.swift */,
 				B10000000000000000000010 /* Info.plist */,
 			);
 			path = FolderPlayer;
@@ -185,6 +188,7 @@
 				A1000000000000000000000D /* NightShiftManager.swift in Sources */,
 				A1000000000000000000000E /* PiPManager.swift in Sources */,
 				A1000000000000000000000F /* SettingsView.swift in Sources */,
+				A10000000000000000000010 /* SubtitleTranslator.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -242,7 +246,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 7;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = FolderPlayer/Info.plist;
@@ -251,7 +255,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.4;
+				MARKETING_VERSION = 2.5;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.FolderPlayer;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -265,7 +269,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 7;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = FolderPlayer/Info.plist;
@@ -274,7 +278,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.4;
+				MARKETING_VERSION = 2.5;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.FolderPlayer;
 				PRODUCT_NAME = "$(TARGET_NAME)";

@@ -12,7 +12,7 @@ on:
     branches: [main, master]
 
 env:
-  WHISPER_MODEL_ID: openai_whisper-large-v3-v20240930_turbo_632MB
+  WHISPER_MODEL_ID: openai_whisper-large-v3-v20240930_626MB
 
 jobs:
   build-ipa:
