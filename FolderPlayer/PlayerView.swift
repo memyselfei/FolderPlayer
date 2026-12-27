@@ -127,10 +127,19 @@ struct PlayerContentView: View {
             guard let request = pendingTranslation else { return }
             do {
                 try await session.prepareTranslation()
-                let requests = request.cues.map { TranslationSession.Request(sourceText: $0.text) }
-                let responses = try await session.translations(from: requests)
-                let translated = zip(request.cues, responses).map { cue, response in
-                    SubtitleCue(start: cue.start, end: cue.end, text: response.targetText)
+                let allCues = request.cues
+                var translated: [SubtitleCue] = []
+                let batchSize = 40
+                var cursor = 0
+                while cursor < allCues.count {
+                    let end = min(cursor + batchSize, allCues.count)
+                    let slice = Array(allCues[cursor..<end])
+                    let requests = slice.map { TranslationSession.Request(sourceText: $0.text) }
+                    let responses = try await session.translations(from: requests)
+                    translated.append(contentsOf: zip(slice, responses).map { cue, response in
+                        SubtitleCue(start: cue.start, end: cue.end, text: response.targetText)
+                    })
+                    cursor = end
                 }
                 await MainActor.run {
                     model.applyTranslation(translated)
@@ -488,7 +497,7 @@ struct PlayerContentView: View {
         VStack(spacing: 10) {
             ProgressView()
                 .tint(.white)
-            Text(speech.isWorking ? "正在识别字幕…" : "正在翻译字幕…")
+            Text(speech.isWorking ? speech.statusText : "正在翻译字幕…")
                 .font(.subheadline.weight(.semibold))
         }
         .foregroundStyle(.white)

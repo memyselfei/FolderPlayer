@@ -11,9 +11,11 @@ struct SubtitleError: LocalizedError {
 
 final class SpeechSubtitleGenerator: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     @Published private(set) var isWorking = false
+    @Published private(set) var statusText = "正在识别字幕…"
 
-    private var recognitionTask: SFSpeechRecognitionTask?
     private var exportSession: AVAssetExportSession?
+    private var activeChunkTask: SFSpeechRecognitionTask?
+    private var useOnDevice = true
 
     // VLC 音轨提取（给 mkv / avi / ts 等系统不支持的格式做兜底）
     private var transcodePlayer: VLCMediaPlayer?
@@ -21,15 +23,48 @@ final class SpeechSubtitleGenerator: NSObject, ObservableObject, VLCMediaPlayerD
     private var transcodeOutput: URL?
     private var transcodeTimeout: DispatchWorkItem?
 
+    private struct Chunk {
+        let start: Double
+        let length: Double
+    }
+
+    private final class ChunkState {
+        var finished = false
+        var lastResult: SFSpeechRecognitionResult?
+        var task: SFSpeechRecognitionTask?
+    }
+
+    private final class ProbeBox {
+        var finished = false
+        var task: SFSpeechRecognitionTask?
+    }
+
     override init() {
         super.init()
     }
 
-    /// language: "zh-CN" / "en-US" / "ja-JP"
+    private func setStatus(_ text: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.statusText = text
+        }
+    }
+
+    /// 手动指定语言："zh-CN" / "en-US" / "ja-JP"
     func generate(mediaURL: URL, language: String, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
+        start(mediaURL: mediaURL, forcedLanguage: language, completion: completion)
+    }
+
+    /// 傻瓜式：自动判断语言（日/英/中）→ 分段识别 → 返回字幕
+    func generateAuto(mediaURL: URL, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
+        start(mediaURL: mediaURL, forcedLanguage: nil, completion: completion)
+    }
+
+    private func start(mediaURL: URL, forcedLanguage: String?, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
         DispatchQueue.main.async {
             guard !self.isWorking else { return }
             self.isWorking = true
+            self.statusText = "正在准备识别…"
+            self.useOnDevice = true
         }
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
             DispatchQueue.main.async {
@@ -39,59 +74,199 @@ final class SpeechSubtitleGenerator: NSObject, ObservableObject, VLCMediaPlayerD
                     completion(.failure(SubtitleError(message: "未获得语音识别权限，请到 设置 > 隐私与安全性 > 语音识别 里允许")))
                     return
                 }
+                self.setStatus("正在提取音轨…")
                 self.extractAudio(from: mediaURL) { audioURL in
                     guard let audioURL else {
                         self.isWorking = false
                         completion(.failure(SubtitleError(message: "提取音轨失败，无法识别这个文件")))
                         return
                     }
-                    self.recognize(audioURL: audioURL, language: language) { result in
-                        self.isWorking = false
-                        try? FileManager.default.removeItem(at: audioURL)
-                        completion(result)
-                    }
+                    self.prepare(audioURL: audioURL, forcedLanguage: forcedLanguage, completion: completion)
                 }
             }
         }
     }
 
-    /// 傻瓜式：自动判断语言（日/英/中）→ 识别 → 返回字幕
-    func generateAuto(mediaURL: URL, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
-        DispatchQueue.main.async {
-            guard !self.isWorking else { return }
-            self.isWorking = true
-        }
-        SFSpeechRecognizer.requestAuthorization { [weak self] status in
+    // MARK: - 拆分音轨 + 识别整段视频
+
+    private func prepare(audioURL: URL, forcedLanguage: String?, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
+        setStatus("正在分析视频时长…")
+        let asset = AVURLAsset(url: audioURL)
+        Task { [weak self] in
+            let seconds = (try? await asset.load(.duration))?.seconds ?? 0
+            let duration = (seconds.isFinite && seconds > 0) ? seconds : 0
             DispatchQueue.main.async {
                 guard let self else { return }
-                guard status == .authorized else {
-                    self.isWorking = false
-                    completion(.failure(SubtitleError(message: "未获得语音识别权限，请到 设置 > 隐私与安全性 > 语音识别 里允许")))
+                self.runPipeline(
+                    audioURL: audioURL,
+                    asset: asset,
+                    duration: duration,
+                    forcedLanguage: forcedLanguage,
+                    completion: completion
+                )
+            }
+        }
+    }
+
+    private func runPipeline(
+        audioURL: URL,
+        asset: AVURLAsset,
+        duration: Double,
+        forcedLanguage: String?,
+        completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void
+    ) {
+        let finish: (Result<[SubtitleCue], SubtitleError>) -> Void = { [weak self] result in
+            DispatchQueue.main.async {
+                self?.isWorking = false
+                self?.statusText = "正在识别字幕…"
+            }
+            try? FileManager.default.removeItem(at: audioURL)
+            completion(result)
+        }
+
+        let chunkLength = 50.0
+        var chunks: [Chunk] = []
+        if duration <= chunkLength + 6 {
+            chunks = [Chunk(start: 0, length: duration > 0 ? duration : chunkLength)]
+        } else {
+            var cursor = 0.0
+            while cursor < duration - 0.5 {
+                chunks.append(Chunk(start: cursor, length: min(chunkLength, duration - cursor)))
+                cursor += chunkLength
+            }
+        }
+
+        let beginTranscription: (String) -> Void = { [weak self] language in
+            guard let self else { return }
+            self.setStatus("正在识别字幕 0/\(chunks.count)…")
+            self.transcribe(
+                chunks: chunks,
+                index: 0,
+                asset: asset,
+                singleFile: chunks.count == 1,
+                originalAudioURL: audioURL,
+                language: language,
+                collected: [],
+                lastError: nil,
+                finish: finish
+            )
+        }
+
+        if let forcedLanguage {
+            beginTranscription(forcedLanguage)
+        } else {
+            setStatus("正在判断语音语言…")
+            detectLanguage(audioURL: audioURL) { [weak self] language in
+                guard self != nil else { return }
+                beginTranscription(language)
+            }
+        }
+    }
+
+    private func transcribe(
+        chunks: [Chunk],
+        index: Int,
+        asset: AVURLAsset,
+        singleFile: Bool,
+        originalAudioURL: URL,
+        language: String,
+        collected: [SubtitleCue],
+        lastError: String?,
+        finish: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void
+    ) {
+        guard index < chunks.count else {
+            if collected.isEmpty {
+                finish(.failure(SubtitleError(message: lastError ?? "没有识别到语音内容")))
+            } else {
+                finish(.success(collected.sorted { $0.start < $1.start }))
+            }
+            return
+        }
+        let chunk = chunks[index]
+        setStatus("正在识别字幕 \(index + 1)/\(chunks.count)…")
+
+        let handle: (URL, Bool) -> Void = { [weak self] chunkURL, temporary in
+            guard let self else { return }
+            self.recognizeChunkWithFallback(audioURL: chunkURL, language: language, length: chunk.length) { result in
+                if temporary {
+                    try? FileManager.default.removeItem(at: chunkURL)
+                }
+                var nextCollected = collected
+                var nextError = lastError
+                switch result {
+                case .success(let cues):
+                    let shifted = cues.map { cue in
+                        SubtitleCue(start: cue.start + chunk.start, end: cue.end + chunk.start, text: cue.text)
+                    }
+                    nextCollected.append(contentsOf: shifted)
+                case .failure(let error):
+                    nextError = error.message
+                }
+                self.transcribe(
+                    chunks: chunks,
+                    index: index + 1,
+                    asset: asset,
+                    singleFile: singleFile,
+                    originalAudioURL: originalAudioURL,
+                    language: language,
+                    collected: nextCollected,
+                    lastError: nextError,
+                    finish: finish
+                )
+            }
+        }
+
+        if singleFile {
+            handle(originalAudioURL, false)
+        } else {
+            exportChunk(asset: asset, start: chunk.start, duration: chunk.length) { chunkURL in
+                guard let chunkURL else {
+                    self.transcribe(
+                        chunks: chunks,
+                        index: index + 1,
+                        asset: asset,
+                        singleFile: singleFile,
+                        originalAudioURL: originalAudioURL,
+                        language: language,
+                        collected: collected,
+                        lastError: "音轨分段失败",
+                        finish: finish
+                    )
                     return
                 }
-                self.extractAudio(from: mediaURL) { audioURL in
-                    guard let audioURL else {
-                        self.isWorking = false
-                        completion(.failure(SubtitleError(message: "提取音轨失败，无法识别这个文件")))
-                        return
-                    }
-                    self.detectLanguage(audioURL: audioURL) { language in
-                        self.recognize(audioURL: audioURL, language: language) { result in
-                            self.isWorking = false
-                            try? FileManager.default.removeItem(at: audioURL)
-                            completion(result)
-                        }
-                    }
+                handle(chunkURL, true)
+            }
+        }
+    }
+
+    private func exportChunk(asset: AVURLAsset, start: Double, duration: Double, completion: @escaping (URL?) -> Void) {
+        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+            completion(nil)
+            return
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("speech-chunk-\(UUID().uuidString).m4a")
+        try? FileManager.default.removeItem(at: url)
+        session.outputURL = url
+        session.outputFileType = .m4a
+        session.timeRange = CMTimeRange(
+            start: CMTime(seconds: start, preferredTimescale: 600),
+            duration: CMTime(seconds: duration, preferredTimescale: 600)
+        )
+        exportSession = session
+        session.exportAsynchronously { [weak self] in
+            DispatchQueue.main.async {
+                self?.exportSession = nil
+                if session.status == .completed, FileManager.default.fileExists(atPath: url.path) {
+                    completion(url)
+                } else {
+                    try? FileManager.default.removeItem(at: url)
+                    completion(nil)
                 }
             }
         }
     }
 
     // MARK: - 自动判断语音语言（用短时间试听打分）
-
-    private final class ProbeBox {
-        var task: SFSpeechRecognitionTask?
-    }
 
     private func detectLanguage(audioURL: URL, completion: @escaping (String) -> Void) {
         let locales = ["ja-JP", "en-US", "zh-CN"]
@@ -104,7 +279,7 @@ final class SpeechSubtitleGenerator: NSObject, ObservableObject, VLCMediaPlayerD
                 return
             }
             let locale = locales[index]
-            probe(locale: locale, audioURL: audioURL) { score in
+            probe(locale: locale, audioURL: audioURL, onDevice: useOnDevice) { score in
                 if score > bestScore {
                     bestScore = score
                     bestLocale = locale
@@ -115,30 +290,38 @@ final class SpeechSubtitleGenerator: NSObject, ObservableObject, VLCMediaPlayerD
         step(0)
     }
 
-    private func probe(locale: String, audioURL: URL, completion: @escaping (Double) -> Void) {
+    private func probe(locale: String, audioURL: URL, onDevice: Bool, completion: @escaping (Double) -> Void) {
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale)), recognizer.isAvailable else {
             DispatchQueue.main.async { completion(0) }
+            return
+        }
+        if onDevice && !recognizer.supportsOnDeviceRecognition {
+            probe(locale: locale, audioURL: audioURL, onDevice: false, completion: completion)
             return
         }
         let request = SFSpeechURLRecognitionRequest(url: audioURL)
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
-        if recognizer.supportsOnDeviceRecognition {
+        if onDevice {
             request.requiresOnDeviceRecognition = true
         }
         let box = ProbeBox()
-        var finished = false
-        let finish: (Double) -> Void = { score in
+        let finish: (Double, Bool) -> Void = { [weak self] score, retryServer in
             DispatchQueue.main.async {
-                guard !finished else { return }
-                finished = true
+                guard let self, !box.finished else { return }
+                box.finished = true
                 box.task?.cancel()
-                completion(score)
+                if retryServer {
+                    self.probe(locale: locale, audioURL: audioURL, onDevice: false, completion: completion)
+                } else {
+                    completion(score)
+                }
             }
         }
         let task = recognizer.recognitionTask(with: request) { result, error in
             if error != nil {
-                finish(0)
+                // 设备端资源不全/被关闭时，自动改走苹果在线识别再试一次
+                finish(0, onDevice)
                 return
             }
             guard let result else { return }
@@ -147,14 +330,85 @@ final class SpeechSubtitleGenerator: NSObject, ObservableObject, VLCMediaPlayerD
                 let avg = segments.isEmpty ? 0 : segments.reduce(0.0) { $0 + Double($1.confidence) } / Double(segments.count)
                 let text = result.bestTranscription.formattedString
                 let lengthBonus = min(Double(text.count), 30.0) / 30.0
-                finish(avg * (0.5 + 0.5 * lengthBonus) + (result.isFinal ? 0.02 : 0))
+                finish(avg * (0.5 + 0.5 * lengthBonus) + (result.isFinal ? 0.02 : 0), false)
             }
         }
         DispatchQueue.main.async {
             box.task = task
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6.5) {
-            finish(0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 7.0) {
+            finish(0, false)
+        }
+    }
+
+    // MARK: - 单段识别（设备端失败自动切在线）
+
+    private func recognizeChunkWithFallback(audioURL: URL, language: String, length: Double, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
+        recognizeChunk(audioURL: audioURL, language: language, length: length) { [weak self] result in
+            guard let self else { return }
+            if case .failure = result, self.useOnDevice {
+                self.useOnDevice = false
+                self.recognizeChunk(audioURL: audioURL, language: language, length: length, completion: completion)
+            } else {
+                completion(result)
+            }
+        }
+    }
+
+    private func recognizeChunk(audioURL: URL, language: String, length: Double, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language)) else {
+            completion(.failure(SubtitleError(message: "系统不支持该语言的语音识别")))
+            return
+        }
+        guard recognizer.isAvailable else {
+            completion(.failure(SubtitleError(message: "语音识别服务当前不可用，请检查 Siri 与听写设置")))
+            return
+        }
+        let request = SFSpeechURLRecognitionRequest(url: audioURL)
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        if useOnDevice && recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+        }
+        let state = ChunkState()
+        let finish: (Result<[SubtitleCue], SubtitleError>) -> Void = { [weak self] result in
+            DispatchQueue.main.async {
+                guard !state.finished else { return }
+                state.finished = true
+                state.task?.cancel()
+                self?.activeChunkTask = nil
+                completion(result)
+            }
+        }
+        let task = recognizer.recognitionTask(with: request) { result, error in
+            if let result {
+                state.lastResult = result
+                if result.isFinal {
+                    let cues = SpeechSubtitleGenerator.buildCues(from: result.bestTranscription.segments)
+                    finish(.success(cues))
+                    return
+                }
+            }
+            if error != nil {
+                if let partial = state.lastResult, !partial.bestTranscription.segments.isEmpty {
+                    let cues = SpeechSubtitleGenerator.buildCues(from: partial.bestTranscription.segments)
+                    finish(.success(cues))
+                } else {
+                    finish(.failure(SubtitleError(message: "识别失败：\(error?.localizedDescription ?? "未知错误")")))
+                }
+            }
+        }
+        state.task = task
+        activeChunkTask = task
+        let timeout = max(50.0, length * 6.0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
+            if state.finished { return }
+            if let partial = state.lastResult, !partial.bestTranscription.segments.isEmpty {
+                let cues = SpeechSubtitleGenerator.buildCues(from: partial.bestTranscription.segments)
+                finish(.success(cues))
+            } else {
+                finish(.failure(SubtitleError(message: "识别超时，请检查网络或稍后再试")))
+            }
         }
     }
 
@@ -187,6 +441,7 @@ final class SpeechSubtitleGenerator: NSObject, ObservableObject, VLCMediaPlayerD
 
     /// 用 VLC 引擎把任意可播格式的音轨转成 16kHz 单声道 m4a，供语音识别使用
     private func extractAudioViaVLC(from mediaURL: URL, completion: @escaping (URL?) -> Void) {
+        setStatus("正在转换音轨（MKV 等格式会慢一点）…")
         let outputURL = FileManager.default.temporaryDirectory.appendingPathComponent("speech-\(UUID().uuidString).m4a")
         try? FileManager.default.removeItem(at: outputURL)
 
@@ -252,51 +507,6 @@ final class SpeechSubtitleGenerator: NSObject, ObservableObject, VLCMediaPlayerD
             }
         default:
             break
-        }
-    }
-
-    // MARK: - 识别
-
-    private func recognize(audioURL: URL, language: String, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
-        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language)) else {
-            completion(.failure(SubtitleError(message: "系统不支持该语言的语音识别")))
-            return
-        }
-        guard recognizer.isAvailable else {
-            completion(.failure(SubtitleError(message: "语音识别服务当前不可用，请检查 Siri 与听写设置")))
-            return
-        }
-        let request = SFSpeechURLRecognitionRequest(url: audioURL)
-        request.shouldReportPartialResults = false
-        request.addsPunctuation = true
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-        }
-
-        var finished = false
-        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            guard !finished else { return }
-            if let error {
-                finished = true
-                DispatchQueue.main.async {
-                    self?.recognitionTask = nil
-                    completion(.failure(SubtitleError(message: "识别失败：\(error.localizedDescription)")))
-                }
-                return
-            }
-            guard let result else { return }
-            if result.isFinal {
-                finished = true
-                let cues = SpeechSubtitleGenerator.buildCues(from: result.bestTranscription.segments)
-                DispatchQueue.main.async {
-                    self?.recognitionTask = nil
-                    if cues.isEmpty {
-                        completion(.failure(SubtitleError(message: "没有识别到语音内容")))
-                    } else {
-                        completion(.success(cues))
-                    }
-                }
-            }
         }
     }
 

@@ -47,7 +47,7 @@ struct SettingsView: View {
             }
 
             Section("关于") {
-                LabeledContent("版本", value: "2.2")
+                LabeledContent("版本", value: "2.3")
                 LabeledContent("最低系统", value: "iOS / iPadOS 18.0")
             }
         }
