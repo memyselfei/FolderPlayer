@@ -27,6 +27,9 @@ struct PlayerContentView: View {
     @StateObject private var pip = PiPManager()
     @Environment(\.dismiss) private var dismiss
     @AppStorage("nightShiftEnabled") private var nightShiftEnabled = false
+    @AppStorage("autoSpeechEnabled") private var autoSpeechEnabled = true
+
+    @State private var lastAutoSpeechPath: String?
 
     @State private var controlsVisible = true
     @State private var lastInteraction = Date()
@@ -98,6 +101,10 @@ struct PlayerContentView: View {
             volume = model.volume
             brightness = Double(UIScreen.main.brightness)
             lastInteraction = Date()
+            startAutoSpeechIfNeeded()
+        }
+        .onChange(of: model.mediaURL) { _, _ in
+            startAutoSpeechIfNeeded()
         }
         .onDisappear { model.stop() }
         .task {
@@ -346,6 +353,8 @@ struct PlayerContentView: View {
                 set: { model.setSubtitle(enabled: $0) }
             ))
 
+            Toggle("无字幕视频自动识别并翻译", isOn: $autoSpeechEnabled)
+
             if let mediaURL = model.mediaURL {
                 let files = SubtitleLoader.subtitleFiles(for: mediaURL)
                 if !files.isEmpty {
@@ -357,6 +366,14 @@ struct PlayerContentView: View {
                         }
                     }
                 }
+            }
+
+            Divider()
+
+            Button {
+                startAutoSpeech()
+            } label: {
+                Label("自动识别字幕（自动判断语言）", systemImage: "waveform")
             }
 
             Divider()
@@ -573,9 +590,39 @@ struct PlayerContentView: View {
 
     // MARK: - 语音识别
 
+    private func startAutoSpeechIfNeeded() {
+        guard autoSpeechEnabled, !speech.isWorking, model.cues.isEmpty,
+              let url = model.mediaURL, lastAutoSpeechPath != url.path else { return }
+        lastAutoSpeechPath = url.path
+        lastInteraction = Date()
+        speech.generateAuto(mediaURL: url) { result in
+            switch result {
+            case .success(let cues):
+                model.applyRecognizedCues(cues)
+            case .failure(let error):
+                model.reportError(error.message)
+            }
+        }
+    }
+
+    private func startAutoSpeech() {
+        guard let url = model.mediaURL, !speech.isWorking else { return }
+        lastInteraction = Date()
+        lastAutoSpeechPath = url.path
+        speech.generateAuto(mediaURL: url) { result in
+            switch result {
+            case .success(let cues):
+                model.applyRecognizedCues(cues)
+            case .failure(let error):
+                model.reportError(error.message)
+            }
+        }
+    }
+
     private func startSpeech(language: String) {
         guard let url = model.mediaURL else { return }
         lastInteraction = Date()
+        lastAutoSpeechPath = url.path
         speech.generate(mediaURL: url, language: language) { result in
             switch result {
             case .success(let cues):

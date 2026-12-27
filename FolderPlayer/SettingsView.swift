@@ -4,6 +4,7 @@ struct SettingsView: View {
     @AppStorage("appearanceMode") private var appearanceMode = "system"
     @AppStorage("nightShiftEnabled") private var nightShiftEnabled = false
     @AppStorage("nightShiftIntensity") private var nightShiftIntensity = 0.5
+    @AppStorage("autoSpeechEnabled") private var autoSpeechEnabled = true
 
     var body: some View {
         Form {
@@ -36,16 +37,17 @@ struct SettingsView: View {
             }
 
             Section("播放与字幕") {
+                Toggle("无字幕视频自动识别并翻译成中文", isOn: $autoSpeechEnabled)
                 Text("• 长按画面：2× 加速，松开恢复\n• 左半屏上下滑：亮度\n• 右半屏上下滑：音量\n• 水平滑动：拖动进度\n• 双击左/右：快退/快进 10 秒；双击中间：播放/暂停\n• 单击：显示/隐藏控制条")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                Text("字幕菜单里可以对没有字幕的视频自动识别（中文 / 英语 / 日语），也可把英语、日语字幕自动或手动翻译成中文。")
+                Text("打开没有字幕的英/日/中原版视频时，会自动判断语言、识别出字幕并翻译成中文；已有外挂字幕的英语、日语视频会自动翻译成中文。字幕菜单里也能手动指定语言。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
 
             Section("关于") {
-                LabeledContent("版本", value: "1.0")
+                LabeledContent("版本", value: "2.1")
                 LabeledContent("最低系统", value: "iOS / iPadOS 18.0")
             }
         }

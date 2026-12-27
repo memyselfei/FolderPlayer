@@ -41,7 +41,7 @@ final class PlayerModel: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     @Published var isTranslating = false
     @Published var autoTranslate = true
 
-    private(set) var mediaURL: URL?
+    @Published private(set) var mediaURL: URL?
 
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
