@@ -580,8 +580,8 @@ struct PlayerContentView: View {
             switch result {
             case .success(let cues):
                 model.applyRecognizedCues(cues)
-            case .failure(let message):
-                model.reportError(message)
+            case .failure(let error):
+                model.reportError(error.message)
             }
         }
     }

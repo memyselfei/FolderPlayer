@@ -2,7 +2,12 @@ import Foundation
 import Speech
 import AVFoundation
 
-/// 用系统语音识别给没有字幕的视频自动生成带时间轴的字幕
+/// 使用系统语音识别给没有字幕的视频自动生成带时间轴的字幕
+struct SubtitleError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 final class SpeechSubtitleGenerator: ObservableObject {
     @Published private(set) var isWorking = false
 
@@ -10,7 +15,7 @@ final class SpeechSubtitleGenerator: ObservableObject {
     private var exportSession: AVAssetExportSession?
 
     /// language: "zh-CN" / "en-US" / "ja-JP"
-    func generate(mediaURL: URL, language: String, completion: @escaping (Result<[SubtitleCue], String>) -> Void) {
+    func generate(mediaURL: URL, language: String, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
         DispatchQueue.main.async {
             guard !self.isWorking else { return }
             self.isWorking = true
@@ -20,13 +25,13 @@ final class SpeechSubtitleGenerator: ObservableObject {
                 guard let self else { return }
                 guard status == .authorized else {
                     self.isWorking = false
-                    completion(.failure("未获得语音识别权限，请到 设置 > 隐私与安全性 > 语音识别 里允许"))
+                    completion(.failure(SubtitleError(message: "未获得语音识别权限，请到 设置 > 隐私与安全性 > 语音识别 里允许")))
                     return
                 }
                 self.extractAudio(from: mediaURL) { audioURL in
                     guard let audioURL else {
                         self.isWorking = false
-                        completion(.failure("提取音轨失败，无法识别这个文件"))
+                        completion(.failure(SubtitleError(message: "提取音轨失败，无法识别这个文件")))
                         return
                     }
                     self.recognize(audioURL: audioURL, language: language) { result in
@@ -66,13 +71,13 @@ final class SpeechSubtitleGenerator: ObservableObject {
 
     // MARK: - 识别
 
-    private func recognize(audioURL: URL, language: String, completion: @escaping (Result<[SubtitleCue], String>) -> Void) {
+    private func recognize(audioURL: URL, language: String, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language)) else {
-            completion(.failure("系统不支持该语言的语音识别"))
+            completion(.failure(SubtitleError(message: "系统不支持该语言的语音识别")))
             return
         }
         guard recognizer.isAvailable else {
-            completion(.failure("语音识别服务当前不可用，请检查 Siri 与听写设置"))
+            completion(.failure(SubtitleError(message: "语音识别服务当前不可用，请检查 Siri 与听写设置")))
             return
         }
         let request = SFSpeechURLRecognitionRequest(url: audioURL)
@@ -89,7 +94,7 @@ final class SpeechSubtitleGenerator: ObservableObject {
                 finished = true
                 DispatchQueue.main.async {
                     self?.recognitionTask = nil
-                    completion(.failure("识别失败：\(error.localizedDescription)"))
+                    completion(.failure(SubtitleError(message: "识别失败：\(error.localizedDescription)")))
                 }
                 return
             }
@@ -100,7 +105,7 @@ final class SpeechSubtitleGenerator: ObservableObject {
                 DispatchQueue.main.async {
                     self?.recognitionTask = nil
                     if cues.isEmpty {
-                        completion(.failure("没有识别到语音内容"))
+                        completion(.failure(SubtitleError(message: "没有识别到语音内容")))
                     } else {
                         completion(.success(cues))
                     }
