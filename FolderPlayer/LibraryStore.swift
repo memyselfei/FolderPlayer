@@ -1,15 +1,24 @@
 import Foundation
 import SwiftUI
 
+struct LibraryRoot: Identifiable, Codable, Hashable {
+    var id: UUID
+    var name: String
+    var bookmark: Data
+}
+
 final class LibraryStore: ObservableObject {
-    @Published private(set) var rootURL: URL?
-    @Published private(set) var rootName: String = ""
+    /// 用户添加的所有媒体文件夹（可多选多个）
+    @Published private(set) var roots: [LibraryRoot] = []
     @Published var categories: [Category] = []
     @Published private(set) var progress: [String: Double] = [:]
     @Published private(set) var recentPaths: [String] = []
 
+    private var rootURLs: [UUID: URL] = [:]
+
     private let defaults = UserDefaults.standard
-    private let bookmarkKey = "rootFolderBookmark"
+    private let rootsKey = "libraryRoots"
+    private let legacyBookmarkKey = "rootFolderBookmark"
     private let categoriesKey = "categories"
     private let progressKey = "playbackProgress"
     private let recentKey = "recentPaths"
@@ -18,67 +27,175 @@ final class LibraryStore: ObservableObject {
         loadCategories()
         loadProgress()
         recentPaths = defaults.stringArray(forKey: recentKey) ?? []
-        restoreRoot()
+        restoreRoots()
     }
 
     deinit {
-        rootURL?.stopAccessingSecurityScopedResource()
+        for url in rootURLs.values {
+            url.stopAccessingSecurityScopedResource()
+        }
     }
 
-    // MARK: - 文件夹授权
+    // MARK: - 文件夹授权（多文件夹）
 
-    private func restoreRoot() {
-        guard let data = defaults.data(forKey: bookmarkKey) else { return }
-        var stale = false
-        do {
-            let url = try URL(
-                resolvingBookmarkData: data,
-                options: [.withoutUI],
-                relativeTo: nil,
-                bookmarkDataIsStale: &stale
-            )
-            if url.startAccessingSecurityScopedResource() {
-                rootURL = url
-                rootName = url.lastPathComponent
-                if stale {
-                    saveBookmark(for: url)
+    private func restoreRoots() {
+        if let data = defaults.data(forKey: rootsKey) {
+            guard let decoded = try? JSONDecoder().decode([LibraryRoot].self, from: data) else { return }
+            var updated = decoded
+            var changed = false
+            for index in updated.indices {
+                var stale = false
+                if let url = try? URL(
+                    resolvingBookmarkData: updated[index].bookmark,
+                    options: [.withoutUI],
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &stale
+                ) {
+                    _ = url.startAccessingSecurityScopedResource()
+                    rootURLs[updated[index].id] = url
+                    let resolvedName = url.lastPathComponent
+                    if updated[index].name != resolvedName {
+                        updated[index].name = resolvedName
+                        changed = true
+                    }
+                    if stale, let fresh = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+                        updated[index].bookmark = fresh
+                        changed = true
+                    }
                 }
             }
-        } catch {
-            defaults.removeObject(forKey: bookmarkKey)
+            roots = updated
+            if changed { saveRoots() }
+            return
         }
+        migrateLegacyRoot()
     }
 
-    private func saveBookmark(for url: URL) {
-        if let data = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
-            defaults.set(data, forKey: bookmarkKey)
+    /// 旧版本只有一个媒体文件夹，升级后自动迁移成第一个文件夹
+    private func migrateLegacyRoot() {
+        guard let data = defaults.data(forKey: legacyBookmarkKey) else { return }
+        guard let url = try? URL(
+            resolvingBookmarkData: data,
+            options: [.withoutUI],
+            relativeTo: nil,
+            bookmarkDataIsStale: nil
+        ), let bookmark = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) else {
+            defaults.removeObject(forKey: legacyBookmarkKey)
+            return
         }
-    }
-
-    func setRootFolder(_ url: URL) {
-        rootURL?.stopAccessingSecurityScopedResource()
         _ = url.startAccessingSecurityScopedResource()
-        saveBookmark(for: url)
-        rootURL = url
-        rootName = url.lastPathComponent
-        progress = [:]
-        recentPaths = []
-        defaults.removeObject(forKey: progressKey)
-        defaults.removeObject(forKey: recentKey)
-        categories = []
+        let root = LibraryRoot(id: UUID(), name: url.lastPathComponent, bookmark: bookmark)
+        roots = [root]
+        rootURLs[root.id] = url
+        let prefix = root.id.uuidString + "/"
+
+        progress = Dictionary(uniqueKeysWithValues: progress.map { (prefix + $0.key, $0.value) })
+        if let encoded = try? JSONEncoder().encode(progress) {
+            defaults.set(encoded, forKey: progressKey)
+        }
+        recentPaths = recentPaths.map { prefix + $0 }
+        defaults.set(recentPaths, forKey: recentKey)
+        for index in categories.indices {
+            categories[index].paths = categories[index].paths.map { prefix + $0 }
+        }
+        saveCategories()
+        saveRoots()
+        defaults.removeObject(forKey: legacyBookmarkKey)
+    }
+
+    private func saveRoots() {
+        if let data = try? JSONEncoder().encode(roots) {
+            defaults.set(data, forKey: rootsKey)
+        }
+    }
+
+    /// 添加一个或多个媒体文件夹（文件选择器里可多选）
+    @discardableResult
+    func addRoots(_ urls: [URL]) -> Int {
+        var added = 0
+        for url in urls {
+            let targetPath = url.standardizedFileURL.path
+            if rootURLs.values.contains(where: { $0.standardizedFileURL.path == targetPath }) {
+                continue
+            }
+            _ = url.startAccessingSecurityScopedResource()
+            guard let bookmark = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) else {
+                continue
+            }
+            let root = LibraryRoot(id: UUID(), name: url.lastPathComponent, bookmark: bookmark)
+            rootURLs[root.id] = url
+            roots.append(root)
+            added += 1
+        }
+        if added > 0 {
+            saveRoots()
+        }
+        return added
+    }
+
+    /// 移除一个媒体文件夹，同时清理它在进度、最近播放、分类里的记录（不影响磁盘文件）
+    func removeRoot(id: UUID) {
+        rootURLs[id]?.stopAccessingSecurityScopedResource()
+        rootURLs.removeValue(forKey: id)
+        roots.removeAll { $0.id == id }
+        saveRoots()
+
+        let rootPath = id.uuidString
+        let prefix = rootPath + "/"
+        progress = progress.filter { !($0.key == rootPath || $0.key.hasPrefix(prefix)) }
+        if let encoded = try? JSONEncoder().encode(progress) {
+            defaults.set(encoded, forKey: progressKey)
+        }
+        recentPaths.removeAll { $0 == rootPath || $0.hasPrefix(prefix) }
+        defaults.set(recentPaths, forKey: recentKey)
+        categories = categories.map { category in
+            var copy = category
+            copy.paths.removeAll { $0 == rootPath || $0.hasPrefix(prefix) }
+            return copy
+        }
         saveCategories()
         ThumbnailStore.shared.removeAll()
     }
 
+    func rootName(forID idString: String) -> String? {
+        roots.first { $0.id.uuidString == idString }?.name
+    }
+
+    /// 路径规则："<文件夹UUID>/<文件夹内相对路径>"；空字符串是「全部文件夹」根列表
+    func title(for path: String) -> String {
+        if path.isEmpty { return "全部文件夹" }
+        let comps = path.components(separatedBy: "/")
+        if comps.count == 1 {
+            return rootName(forID: comps[0]) ?? "文件夹"
+        }
+        return comps.last ?? "文件夹"
+    }
+
     func url(for path: String) -> URL? {
-        guard let root = rootURL else { return nil }
-        if path.isEmpty { return root }
-        return root.appendingPathComponent(path)
+        if path.isEmpty { return nil }
+        let comps = path.components(separatedBy: "/")
+        guard let id = UUID(uuidString: comps[0]), let root = rootURLs[id] else { return nil }
+        if comps.count == 1 { return root }
+        let relative = comps.dropFirst().joined(separator: "/")
+        return root.appendingPathComponent(relative)
     }
 
     // MARK: - 目录扫描
 
     func items(in relativePath: String) -> [MediaItem] {
+        if relativePath.isEmpty {
+            return roots.compactMap { root in
+                guard rootURLs[root.id] != nil else { return nil }
+                return MediaItem(
+                    path: root.id.uuidString,
+                    name: root.name,
+                    isDirectory: true,
+                    kind: .folder,
+                    size: nil,
+                    modified: nil
+                )
+            }
+        }
         guard let dir = url(for: relativePath) else { return [] }
         let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
         guard let urls = try? FileManager.default.contentsOfDirectory(
@@ -94,7 +211,7 @@ final class LibraryStore: ObservableObject {
             let values = try? fileURL.resourceValues(forKeys: Set(keys))
             let isDirectory = values?.isDirectory ?? false
             let name = fileURL.lastPathComponent
-            let childPath = relativePath.isEmpty ? name : relativePath + "/" + name
+            let childPath = relativePath + "/" + name
             if isDirectory {
                 results.append(MediaItem(
                     path: childPath,

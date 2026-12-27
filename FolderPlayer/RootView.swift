@@ -29,10 +29,10 @@ struct RootView: View {
             }
         }
         .sheet(isPresented: $showFolderPicker) {
-            DocumentPicker(contentTypes: [.folder]) { url in
+            DocumentPicker(contentTypes: [.folder]) { urls in
                 showFolderPicker = false
-                if let url {
-                    library.setRootFolder(url)
+                if !urls.isEmpty {
+                    library.addRoots(urls)
                 }
             }
         }
@@ -84,21 +84,31 @@ struct RootView: View {
             }
 
             Section("文件夹") {
-                if let rootURL = library.rootURL {
-                    Button {
-                        showFolderPicker = true
-                    } label: {
-                        Label("更换媒体文件夹", systemImage: "folder.badge.gearshape")
-                    }
-                    Text(rootURL.lastPathComponent)
+                ForEach(library.roots) { root in
+                    Label(root.name, systemImage: "folder.fill")
+                        .lineLimit(1)
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                library.removeRoot(id: root.id)
+                            } label: {
+                                Label("移除这个文件夹", systemImage: "trash")
+                            }
+                        }
+                }
+
+                Button {
+                    showFolderPicker = true
+                } label: {
+                    Label(
+                        library.roots.isEmpty ? "选择媒体文件夹（可多选）" : "添加文件夹（可多选）",
+                        systemImage: "folder.badge.plus"
+                    )
+                }
+
+                if !library.roots.isEmpty {
+                    Text("已添加 \(library.roots.count) 个文件夹；长按文件夹名可移除。其它文件夹里的内容都保留，不会动磁盘文件。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                } else {
-                    Button {
-                        showFolderPicker = true
-                    } label: {
-                        Label("选择媒体文件夹", systemImage: "folder.badge.plus")
-                    }
                 }
             }
 
@@ -112,7 +122,7 @@ struct RootView: View {
 
     @ViewBuilder
     private var detailContent: some View {
-        if library.rootURL == nil {
+        if library.roots.isEmpty {
             WelcomeView(onChooseFolder: { showFolderPicker = true })
         } else {
             switch selection ?? .browse {
@@ -143,13 +153,13 @@ struct WelcomeView: View {
                 .foregroundStyle(Color.accentColor)
             Text("选择一个媒体文件夹")
                 .font(.title2.bold())
-            Text("授权后可以按你建好的文件夹分类浏览、播放，并自动记住播放进度。\n可以在「文件」App 里建好「电影」「课程」「演唱会」等文件夹。")
+            Text("可以一次多选几个文件夹作为媒体库，授权后按你建好的文件夹分类浏览、播放，并自动记住播放进度。\n以后还能随时在左侧「文件夹」里继续添加或移除。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 520)
+                .frame(maxWidth: 540)
             Button(action: onChooseFolder) {
-                Label("选择文件夹", systemImage: "folder")
+                Label("选择文件夹（可多选）", systemImage: "folder")
                     .font(.headline)
                     .padding(.horizontal, 8)
             }
@@ -164,29 +174,30 @@ struct WelcomeView: View {
 
 struct DocumentPicker: UIViewControllerRepresentable {
     let contentTypes: [UTType]
-    let onPick: (URL?) -> Void
+    var allowsMultipleSelection = true
+    let onPick: ([URL]) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: false)
         picker.delegate = context.coordinator
-        picker.allowsMultipleSelection = false
+        picker.allowsMultipleSelection = allowsMultipleSelection
         return picker
     }
 
     func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
 
     final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onPick: (URL?) -> Void
-        init(onPick: @escaping (URL?) -> Void) { self.onPick = onPick }
+        let onPick: ([URL]) -> Void
+        init(onPick: @escaping ([URL]) -> Void) { self.onPick = onPick }
 
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            onPick(urls.first)
+            onPick(urls)
         }
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            onPick(nil)
+            onPick([])
         }
     }
 }

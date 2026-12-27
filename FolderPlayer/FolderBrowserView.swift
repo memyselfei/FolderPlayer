@@ -44,7 +44,7 @@ struct FolderBrowserView: View {
         .task(id: path) {
             reload()
         }
-        .onChange(of: library.rootURL) { reload() }
+        .onChange(of: library.roots) { reload() }
         .refreshable { reload() }
         .fullScreenCover(item: $playerRequest) { request in
             PlayerScreen(playlist: request.playlist, startIndex: request.startIndex)
@@ -61,9 +61,9 @@ struct FolderBrowserView: View {
 
     private var titleText: String {
         if path.isEmpty {
-            return library.rootName.isEmpty ? "媒体库" : library.rootName
+            return library.roots.isEmpty ? "媒体库" : "全部文件夹"
         }
-        return (path as NSString).lastPathComponent
+        return library.title(for: path)
     }
 
     private var sortedItems: [MediaItem] {
