@@ -1,9 +1,9 @@
 import Foundation
-import Speech
 import AVFoundation
 import MobileVLCKit
+import WhisperKit
 
-/// 使用系统语音识别给没有字幕的视频自动生成带时间轴的字幕
+/// 使用内置本地 Whisper 模型给没有字幕的视频自动生成带时间轴的字幕
 struct SubtitleError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -14,30 +14,12 @@ final class SpeechSubtitleGenerator: NSObject, ObservableObject, VLCMediaPlayerD
     @Published private(set) var statusText = "正在识别字幕…"
 
     private var exportSession: AVAssetExportSession?
-    private var activeChunkTask: SFSpeechRecognitionTask?
-    private var useOnDevice = true
 
     // VLC 音轨提取（给 mkv / avi / ts 等系统不支持的格式做兜底）
     private var transcodePlayer: VLCMediaPlayer?
     private var transcodeCompletion: ((URL?) -> Void)?
     private var transcodeOutput: URL?
     private var transcodeTimeout: DispatchWorkItem?
-
-    private struct Chunk {
-        let start: Double
-        let length: Double
-    }
-
-    private final class ChunkState {
-        var finished = false
-        var lastResult: SFSpeechRecognitionResult?
-        var task: SFSpeechRecognitionTask?
-    }
-
-    private final class ProbeBox {
-        var finished = false
-        var task: SFSpeechRecognitionTask?
-    }
 
     override init() {
         super.init()
@@ -51,363 +33,129 @@ final class SpeechSubtitleGenerator: NSObject, ObservableObject, VLCMediaPlayerD
 
     /// 手动指定语言："zh-CN" / "en-US" / "ja-JP"
     func generate(mediaURL: URL, language: String, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
-        start(mediaURL: mediaURL, forcedLanguage: language, completion: completion)
+        start(mediaURL: mediaURL, forcedLanguage: Self.whisperLanguageCode(language), completion: completion)
     }
 
-    /// 傻瓜式：自动判断语言（日/英/中）→ 分段识别 → 返回字幕
+    /// 傻瓜式：自动判断语言（日/英/中）→ 本地 Whisper 识别 → 返回带时间轴字幕
     func generateAuto(mediaURL: URL, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
         start(mediaURL: mediaURL, forcedLanguage: nil, completion: completion)
+    }
+
+    private static func whisperLanguageCode(_ systemCode: String) -> String {
+        let lower = systemCode.lowercased()
+        if lower.hasPrefix("ja") { return "ja" }
+        if lower.hasPrefix("en") { return "en" }
+        if lower.hasPrefix("zh") { return "zh" }
+        return systemCode
     }
 
     private func start(mediaURL: URL, forcedLanguage: String?, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
         DispatchQueue.main.async {
             guard !self.isWorking else { return }
             self.isWorking = true
-            self.statusText = "正在准备识别…"
-            self.useOnDevice = true
+            self.statusText = "正在准备本地识别…"
         }
-        SFSpeechRecognizer.requestAuthorization { [weak self] status in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                guard status == .authorized else {
+        guard let modelFolder = Bundle.main.url(forResource: "WhisperModel", withExtension: nil)?.path,
+              FileManager.default.fileExists(atPath: modelFolder) else {
+            fail("没有找到内置的本地语音模型", completion: completion)
+            return
+        }
+        setStatus("正在提取音轨…")
+        extractAudio(from: mediaURL) { [weak self] audioURL in
+            guard let self else { return }
+            guard let audioURL else {
+                self.fail("提取音轨失败，无法识别这个文件", completion: completion)
+                return
+            }
+            self.runWhisper(audioURL: audioURL, modelFolder: modelFolder, forcedLanguage: forcedLanguage) { result in
+                try? FileManager.default.removeItem(at: audioURL)
+                DispatchQueue.main.async {
                     self.isWorking = false
-                    completion(.failure(SubtitleError(message: "未获得语音识别权限，请到 设置 > 隐私与安全性 > 语音识别 里允许")))
-                    return
-                }
-                self.setStatus("正在提取音轨…")
-                self.extractAudio(from: mediaURL) { audioURL in
-                    guard let audioURL else {
-                        self.isWorking = false
-                        completion(.failure(SubtitleError(message: "提取音轨失败，无法识别这个文件")))
-                        return
-                    }
-                    self.prepare(audioURL: audioURL, forcedLanguage: forcedLanguage, completion: completion)
+                    self.statusText = "正在识别字幕…"
+                    completion(result)
                 }
             }
         }
     }
 
-    // MARK: - 拆分音轨 + 识别整段视频
-
-    private func prepare(audioURL: URL, forcedLanguage: String?, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
-        setStatus("正在分析视频时长…")
-        let asset = AVURLAsset(url: audioURL)
-        Task { [weak self] in
-            let seconds = (try? await asset.load(.duration))?.seconds ?? 0
-            let duration = (seconds.isFinite && seconds > 0) ? seconds : 0
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.runPipeline(
-                    audioURL: audioURL,
-                    asset: asset,
-                    duration: duration,
-                    forcedLanguage: forcedLanguage,
-                    completion: completion
-                )
-            }
+    private func fail(_ message: String, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
+        DispatchQueue.main.async {
+            self.isWorking = false
+            self.statusText = "正在识别字幕…"
+            completion(.failure(SubtitleError(message: message)))
         }
     }
 
-    private func runPipeline(
+    // MARK: - 本地 Whisper 识别
+
+    private func runWhisper(
         audioURL: URL,
-        asset: AVURLAsset,
-        duration: Double,
+        modelFolder: String,
         forcedLanguage: String?,
         completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void
     ) {
-        let finish: (Result<[SubtitleCue], SubtitleError>) -> Void = { [weak self] result in
-            DispatchQueue.main.async {
-                self?.isWorking = false
-                self?.statusText = "正在识别字幕…"
+        setStatus("正在加载本地 Whisper 模型（首次稍慢）…")
+        let duration: Double = {
+            if let file = try? AVAudioFile(forReading: audioURL) {
+                let rate = file.processingFormat.sampleRate
+                if rate > 0 { return Double(file.length) / rate }
             }
-            try? FileManager.default.removeItem(at: audioURL)
-            completion(result)
-        }
+            return 0
+        }()
+        let audioPath = audioURL.path
 
-        let chunkLength = 50.0
-        var chunks: [Chunk] = []
-        if duration <= chunkLength + 6 {
-            chunks = [Chunk(start: 0, length: duration > 0 ? duration : chunkLength)]
-        } else {
-            var cursor = 0.0
-            while cursor < duration - 0.5 {
-                chunks.append(Chunk(start: cursor, length: min(chunkLength, duration - cursor)))
-                cursor += chunkLength
-            }
-        }
-
-        let beginTranscription: (String) -> Void = { [weak self] language in
+        Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
-            self.setStatus("正在识别字幕 0/\(chunks.count)…")
-            self.transcribe(
-                chunks: chunks,
-                index: 0,
-                asset: asset,
-                singleFile: chunks.count == 1,
-                originalAudioURL: audioURL,
-                language: language,
-                collected: [],
-                lastError: nil,
-                finish: finish
-            )
-        }
-
-        if let forcedLanguage {
-            beginTranscription(forcedLanguage)
-        } else {
-            setStatus("正在判断语音语言…")
-            detectLanguage(audioURL: audioURL) { [weak self] language in
-                guard self != nil else { return }
-                beginTranscription(language)
-            }
-        }
-    }
-
-    private func transcribe(
-        chunks: [Chunk],
-        index: Int,
-        asset: AVURLAsset,
-        singleFile: Bool,
-        originalAudioURL: URL,
-        language: String,
-        collected: [SubtitleCue],
-        lastError: String?,
-        finish: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void
-    ) {
-        guard index < chunks.count else {
-            if collected.isEmpty {
-                finish(.failure(SubtitleError(message: lastError ?? "没有识别到语音内容")))
-            } else {
-                finish(.success(collected.sorted { $0.start < $1.start }))
-            }
-            return
-        }
-        let chunk = chunks[index]
-        setStatus("正在识别字幕 \(index + 1)/\(chunks.count)…")
-
-        let handle: (URL, Bool) -> Void = { [weak self] chunkURL, temporary in
-            guard let self else { return }
-            self.recognizeChunkWithFallback(audioURL: chunkURL, language: language, length: chunk.length) { result in
-                if temporary {
-                    try? FileManager.default.removeItem(at: chunkURL)
-                }
-                var nextCollected = collected
-                var nextError = lastError
-                switch result {
-                case .success(let cues):
-                    let shifted = cues.map { cue in
-                        SubtitleCue(start: cue.start + chunk.start, end: cue.end + chunk.start, text: cue.text)
-                    }
-                    nextCollected.append(contentsOf: shifted)
-                case .failure(let error):
-                    nextError = error.message
-                }
-                self.transcribe(
-                    chunks: chunks,
-                    index: index + 1,
-                    asset: asset,
-                    singleFile: singleFile,
-                    originalAudioURL: originalAudioURL,
-                    language: language,
-                    collected: nextCollected,
-                    lastError: nextError,
-                    finish: finish
+            do {
+                let config = WhisperKitConfig(
+                    modelFolder: modelFolder,
+                    verbose: false,
+                    prewarm: false,
+                    load: true,
+                    download: false
                 )
-            }
-        }
+                let kit = try await WhisperKit(config)
+                var options = DecodingOptions()
+                options.task = .transcribe
+                options.language = forcedLanguage
+                options.detectLanguage = forcedLanguage == nil
+                options.usePrefillPrompt = true
+                options.skipSpecialTokens = true
+                options.withoutTimestamps = false
+                options.wordTimestamps = false
+                options.verbose = false
 
-        if singleFile {
-            handle(originalAudioURL, false)
-        } else {
-            exportChunk(asset: asset, start: chunk.start, duration: chunk.length) { chunkURL in
-                guard let chunkURL else {
-                    self.transcribe(
-                        chunks: chunks,
-                        index: index + 1,
-                        asset: asset,
-                        singleFile: singleFile,
-                        originalAudioURL: originalAudioURL,
-                        language: language,
-                        collected: collected,
-                        lastError: "音轨分段失败",
-                        finish: finish
-                    )
-                    return
+                let results = try await kit.transcribe(audioPath: audioPath, decodeOptions: options) { progress in
+                    if duration > 0 {
+                        let processed = Double(progress.windowId + 1) * 30.0
+                        let pct = min(99, max(1, Int(processed / duration * 100)))
+                        self.setStatus("本地 Whisper 识别中 \(pct)%…")
+                    } else {
+                        self.setStatus("本地 Whisper 识别中…")
+                    }
+                    return true
                 }
-                handle(chunkURL, true)
-            }
-        }
-    }
 
-    private func exportChunk(asset: AVURLAsset, start: Double, duration: Double, completion: @escaping (URL?) -> Void) {
-        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
-            completion(nil)
-            return
-        }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("speech-chunk-\(UUID().uuidString).m4a")
-        try? FileManager.default.removeItem(at: url)
-        session.outputURL = url
-        session.outputFileType = .m4a
-        session.timeRange = CMTimeRange(
-            start: CMTime(seconds: start, preferredTimescale: 600),
-            duration: CMTime(seconds: duration, preferredTimescale: 600)
-        )
-        exportSession = session
-        session.exportAsynchronously { [weak self] in
-            DispatchQueue.main.async {
-                self?.exportSession = nil
-                if session.status == .completed, FileManager.default.fileExists(atPath: url.path) {
-                    completion(url)
-                } else {
-                    try? FileManager.default.removeItem(at: url)
-                    completion(nil)
+                var cues: [SubtitleCue] = []
+                for result in results {
+                    for seg in result.segments {
+                        let text = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !text.isEmpty, seg.end > seg.start else { continue }
+                        cues.append(SubtitleCue(start: Double(seg.start), end: Double(seg.end), text: text))
+                    }
                 }
-            }
-        }
-    }
-
-    // MARK: - 自动判断语音语言（用短时间试听打分）
-
-    private func detectLanguage(audioURL: URL, completion: @escaping (String) -> Void) {
-        let locales = ["ja-JP", "en-US", "zh-CN"]
-        var bestLocale = "ja-JP"
-        var bestScore = 0.0
-
-        func step(_ index: Int) {
-            guard index < locales.count else {
-                completion(bestScore > 0.02 ? bestLocale : "ja-JP")
-                return
-            }
-            let locale = locales[index]
-            probe(locale: locale, audioURL: audioURL, onDevice: useOnDevice) { score in
-                if score > bestScore {
-                    bestScore = score
-                    bestLocale = locale
+                let sorted = cues.sorted { $0.start < $1.start }
+                DispatchQueue.main.async {
+                    self.isWorking = false
+                    self.statusText = "正在识别字幕…"
+                    if sorted.isEmpty {
+                        completion(.failure(SubtitleError(message: "本地 Whisper 没有识别到语音内容")))
+                    } else {
+                        completion(.success(sorted))
+                    }
                 }
-                step(index + 1)
-            }
-        }
-        step(0)
-    }
-
-    private func probe(locale: String, audioURL: URL, onDevice: Bool, completion: @escaping (Double) -> Void) {
-        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale)), recognizer.isAvailable else {
-            DispatchQueue.main.async { completion(0) }
-            return
-        }
-        if onDevice && !recognizer.supportsOnDeviceRecognition {
-            probe(locale: locale, audioURL: audioURL, onDevice: false, completion: completion)
-            return
-        }
-        let request = SFSpeechURLRecognitionRequest(url: audioURL)
-        request.shouldReportPartialResults = true
-        request.addsPunctuation = true
-        if onDevice {
-            request.requiresOnDeviceRecognition = true
-        }
-        let box = ProbeBox()
-        let finish: (Double, Bool) -> Void = { [weak self] score, retryServer in
-            DispatchQueue.main.async {
-                guard let self, !box.finished else { return }
-                box.finished = true
-                box.task?.cancel()
-                if retryServer {
-                    self.probe(locale: locale, audioURL: audioURL, onDevice: false, completion: completion)
-                } else {
-                    completion(score)
-                }
-            }
-        }
-        let task = recognizer.recognitionTask(with: request) { result, error in
-            if error != nil {
-                // 设备端资源不全/被关闭时，自动改走苹果在线识别再试一次
-                finish(0, onDevice)
-                return
-            }
-            guard let result else { return }
-            let segments = result.bestTranscription.segments
-            if result.isFinal || segments.count >= 6 {
-                let avg = segments.isEmpty ? 0 : segments.reduce(0.0) { $0 + Double($1.confidence) } / Double(segments.count)
-                let text = result.bestTranscription.formattedString
-                let lengthBonus = min(Double(text.count), 30.0) / 30.0
-                finish(avg * (0.5 + 0.5 * lengthBonus) + (result.isFinal ? 0.02 : 0), false)
-            }
-        }
-        DispatchQueue.main.async {
-            box.task = task
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 7.0) {
-            finish(0, false)
-        }
-    }
-
-    // MARK: - 单段识别（设备端失败自动切在线）
-
-    private func recognizeChunkWithFallback(audioURL: URL, language: String, length: Double, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
-        recognizeChunk(audioURL: audioURL, language: language, length: length) { [weak self] result in
-            guard let self else { return }
-            if case .failure = result, self.useOnDevice {
-                self.useOnDevice = false
-                self.recognizeChunk(audioURL: audioURL, language: language, length: length, completion: completion)
-            } else {
-                completion(result)
-            }
-        }
-    }
-
-    private func recognizeChunk(audioURL: URL, language: String, length: Double, completion: @escaping (Result<[SubtitleCue], SubtitleError>) -> Void) {
-        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language)) else {
-            completion(.failure(SubtitleError(message: "系统不支持该语言的语音识别")))
-            return
-        }
-        guard recognizer.isAvailable else {
-            completion(.failure(SubtitleError(message: "语音识别服务当前不可用，请检查 Siri 与听写设置")))
-            return
-        }
-        let request = SFSpeechURLRecognitionRequest(url: audioURL)
-        request.shouldReportPartialResults = true
-        request.addsPunctuation = true
-        if useOnDevice && recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-        }
-        let state = ChunkState()
-        let finish: (Result<[SubtitleCue], SubtitleError>) -> Void = { [weak self] result in
-            DispatchQueue.main.async {
-                guard !state.finished else { return }
-                state.finished = true
-                state.task?.cancel()
-                self?.activeChunkTask = nil
-                completion(result)
-            }
-        }
-        let task = recognizer.recognitionTask(with: request) { result, error in
-            if let result {
-                state.lastResult = result
-                if result.isFinal {
-                    let cues = SpeechSubtitleGenerator.buildCues(from: result.bestTranscription.segments)
-                    finish(.success(cues))
-                    return
-                }
-            }
-            if error != nil {
-                if let partial = state.lastResult, !partial.bestTranscription.segments.isEmpty {
-                    let cues = SpeechSubtitleGenerator.buildCues(from: partial.bestTranscription.segments)
-                    finish(.success(cues))
-                } else {
-                    finish(.failure(SubtitleError(message: "识别失败：\(error?.localizedDescription ?? "未知错误")")))
-                }
-            }
-        }
-        state.task = task
-        activeChunkTask = task
-        let timeout = max(50.0, length * 6.0)
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
-            if state.finished { return }
-            if let partial = state.lastResult, !partial.bestTranscription.segments.isEmpty {
-                let cues = SpeechSubtitleGenerator.buildCues(from: partial.bestTranscription.segments)
-                finish(.success(cues))
-            } else {
-                finish(.failure(SubtitleError(message: "识别超时，请检查网络或稍后再试")))
+            } catch {
+                self.fail("本地 Whisper 识别失败：\(error.localizedDescription)", completion: completion)
             }
         }
     }
@@ -439,7 +187,7 @@ final class SpeechSubtitleGenerator: NSObject, ObservableObject, VLCMediaPlayerD
         }
     }
 
-    /// 用 VLC 引擎把任意可播格式的音轨转成 16kHz 单声道 m4a，供语音识别使用
+    /// 用 VLC 引擎把任意可播格式的音轨转成 16kHz 单声道 m4a，供 Whisper 识别使用
     private func extractAudioViaVLC(from mediaURL: URL, completion: @escaping (URL?) -> Void) {
         setStatus("正在转换音轨（MKV 等格式会慢一点）…")
         let outputURL = FileManager.default.temporaryDirectory.appendingPathComponent("speech-\(UUID().uuidString).m4a")
@@ -508,57 +256,5 @@ final class SpeechSubtitleGenerator: NSObject, ObservableObject, VLCMediaPlayerD
         default:
             break
         }
-    }
-
-    // MARK: - 把识别片段拼成字幕行
-
-    private static func buildCues(from segments: [SFTranscriptionSegment]) -> [SubtitleCue] {
-        var cues: [SubtitleCue] = []
-        var currentText = ""
-        var currentStart: Double?
-        var currentEnd: Double = 0
-
-        func flush() {
-            let text = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let start = currentStart, !text.isEmpty, currentEnd > start {
-                cues.append(SubtitleCue(start: start, end: currentEnd, text: text))
-            }
-            currentText = ""
-            currentStart = nil
-            currentEnd = 0
-        }
-
-        for segment in segments {
-            if currentStart == nil { currentStart = segment.timestamp }
-            currentText = join(currentText, segment.substring)
-            currentEnd = segment.timestamp + segment.duration
-            let piece = segment.substring
-            let endsSentence = piece.hasSuffix("。") || piece.hasSuffix(".") ||
-                piece.hasSuffix("？") || piece.hasSuffix("?") ||
-                piece.hasSuffix("！") || piece.hasSuffix("!") ||
-                piece.hasSuffix("…")
-            let start = currentStart ?? currentEnd
-            let tooLong = currentText.count >= 24 || (currentEnd - start) >= 5.0
-            if endsSentence || tooLong {
-                flush()
-            }
-        }
-        flush()
-        return cues
-    }
-
-    private static func join(_ lhs: String, _ rhs: String) -> String {
-        guard !lhs.isEmpty else { return rhs }
-        guard let last = lhs.unicodeScalars.last, let first = rhs.unicodeScalars.first else {
-            return lhs + rhs
-        }
-        let needsSpace = isLatin(last) && isLatin(first)
-        return lhs + (needsSpace ? " " : "") + rhs
-    }
-
-    private static func isLatin(_ scalar: Unicode.Scalar) -> Bool {
-        (scalar.value >= 0x30 && scalar.value <= 0x39) ||
-            (scalar.value >= 0x41 && scalar.value <= 0x5A) ||
-            (scalar.value >= 0x61 && scalar.value <= 0x7A)
     }
 }

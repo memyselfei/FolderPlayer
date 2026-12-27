@@ -11,10 +11,13 @@ on:
   push:
     branches: [main, master]
 
+env:
+  WHISPER_MODEL_ID: openai_whisper-large-v3-v20240930_turbo_632MB
+
 jobs:
   build-ipa:
     runs-on: ${{ github.event.inputs.runner || 'macos-15' }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -26,8 +29,41 @@ jobs:
           fi
           pod --version
 
+      - name: Download local Whisper model
+        run: |
+          set -e
+          python3 -m pip install --quiet --upgrade huggingface_hub
+          python3 - "$WHISPER_MODEL_ID" "$RUNNER_TEMP/whisper" <<'PY'
+          import sys, os, shutil
+          from huggingface_hub import snapshot_download, hf_hub_download
+          model_id, out = sys.argv[1], sys.argv[2]
+          os.makedirs(out, exist_ok=True)
+          snapshot_download(repo_id="argmaxinc/whisperkit-coreml", allow_patterns=[model_id + "/*"], local_dir=out)
+          folder = os.path.join(out, model_id)
+          print("downloaded:", os.listdir(folder))
+          if not os.path.exists(os.path.join(folder, "tokenizer.json")):
+              for f in ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json", "vocab.json", "merges.txt"]:
+                  try:
+                      p = hf_hub_download(repo_id="openai/whisper-large-v3", filename=f, local_dir=out)
+                      shutil.copy(p, os.path.join(folder, f))
+                  except Exception as e:
+                      print("skip", f, e)
+          assert os.path.exists(os.path.join(folder, "tokenizer.json")), "tokenizer.json missing"
+          for name in ["AudioEncoder.mlmodelc", "MelSpectrogram.mlmodelc", "TextDecoder.mlmodelc"]:
+              assert os.path.exists(os.path.join(folder, name)), name + " missing"
+          total = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(folder) for f in fs)
+          print("model size MB:", total // 1024 // 1024)
+          PY
+
       - name: Install pods
         run: pod install --verbose
+
+      - name: Resolve Swift packages
+        run: |
+          set -o pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project FolderPlayer.xcodeproj \
+            -scheme FolderPlayer
 
       - name: Build unsigned app
         run: |
@@ -54,6 +90,9 @@ jobs:
           rm -rf "$RUNNER_TEMP/ipa"
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           cp -R "$APP_DIR/FolderPlayer.app" "$RUNNER_TEMP/ipa/Payload/"
+          MODEL_SRC="$RUNNER_TEMP/whisper/$WHISPER_MODEL_ID"
+          cp -RL "$MODEL_SRC" "$RUNNER_TEMP/ipa/Payload/FolderPlayer.app/WhisperModel"
+          du -sh "$RUNNER_TEMP/ipa/Payload/FolderPlayer.app/WhisperModel"
           cd "$RUNNER_TEMP/ipa"
           zip -qry FolderPlayer-unsigned.ipa Payload
           ls -lh FolderPlayer-unsigned.ipa
