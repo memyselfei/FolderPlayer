@@ -74,11 +74,12 @@ final class LibraryStore: ObservableObject {
     /// 旧版本只有一个媒体文件夹，升级后自动迁移成第一个文件夹
     private func migrateLegacyRoot() {
         guard let data = defaults.data(forKey: legacyBookmarkKey) else { return }
+        var stale = false
         guard let url = try? URL(
             resolvingBookmarkData: data,
             options: [.withoutUI],
             relativeTo: nil,
-            bookmarkDataIsStale: nil
+            bookmarkDataIsStale: &stale
         ), let bookmark = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) else {
             defaults.removeObject(forKey: legacyBookmarkKey)
             return
